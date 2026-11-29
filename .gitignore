@@ -1,0 +1,8 @@
+# Real WiFi credentials and ThingSpeak API key: never commit
+arduino_secrets.h
+
+# Editor settings
+.vscode/
+
+# Build output
+build/
