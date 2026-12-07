@@ -2,17 +2,17 @@
 
 Battery-powered weather sensor on a Seeed Studio XIAO ESP32-C5. It reads a
 BMP280 (temperature, pressure, altitude) and an Si7021 (humidity, temperature),
-sleeps between readings, and uploads to a ThingSpeak channel.
+sleeps between readings, uploads to a ThingSpeak channel and publishes the
+readings to an MQTT broker.
 
 ## How it works
 
 - Wakes every 15 minutes from deep sleep and takes one reading.
-- Readings are kept in RTC memory, which survives deep sleep.
-- On every 4th reading (about once an hour) it connects to WiFi and sends all
-  saved readings in one ThingSpeak bulk update over HTTPS, with their original
-  timestamps (clock set by NTP).
-- On power-on or reset it uploads the first reading straight away.
-- If an upload fails, readings are kept (up to 16) and retried on the next upload.
+- Connects to WiFi, sets the clock by NTP, and uploads the reading to ThingSpeak
+  over HTTPS (bulk update, with the reading's timestamp).
+- Publishes the same reading to MQTT, then turns WiFi off and sleeps.
+- If a ThingSpeak upload fails, readings are kept in RTC memory (up to 16) and
+  sent with the next upload.
 - The BMP280 runs in forced mode so it sleeps between measurements.
 
 ## ThingSpeak fields
@@ -23,6 +23,21 @@ sleeps between readings, and uploads to a ThingSpeak channel.
 | field2 | Humidity (%) |
 | field3 | Pressure (mmHg, BMP280) |
 | field4 | Approx. altitude (m, BMP280) |
+
+## MQTT topics
+
+Published as retained messages under the base topic (default `weather/xiao`):
+
+| Topic | Value |
+|---|---|
+| `weather/xiao/tempF` | Temperature (°F) |
+| `weather/xiao/humidity` | Humidity (%) |
+| `weather/xiao/pressure_mmHg` | Pressure (mmHg) |
+| `weather/xiao/altitude_m` | Approx. altitude (m) |
+| `weather/xiao/state` | All of the above plus `time` (UTC), as JSON |
+
+Port 1883 connects without TLS, port 8883 with TLS. MQTT is skipped if
+`SECRET_MQTT_HOST` is empty.
 
 ## Wiring (I2C)
 
@@ -40,9 +55,10 @@ BMP280 address is 0x76, Si7021 is 0x40.
 1. Install the ESP32 board package (Espressif `esp32`, 3.x) and select
    **XIAO_ESP32C5**.
 2. Install libraries: Adafruit BMP280, Adafruit Si7021, Adafruit Unified Sensor,
-   Adafruit BusIO.
+   Adafruit BusIO, PubSubClient.
 3. Copy `arduino_secrets.example.h` to `arduino_secrets.h` and fill in your
-   WiFi name, password, channel ID and ThingSpeak Write API key.
+   WiFi name and password, ThingSpeak channel ID and Write API key, and the
+   MQTT broker settings.
 4. Build and upload, e.g.:
 
    ```

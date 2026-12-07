@@ -6,17 +6,26 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <PubSubClient.h>
 #include <time.h>
 
 #include "arduino_secrets.h"
+
+// MQTT is skipped if the broker host is not set in arduino_secrets.h
+#ifndef SECRET_MQTT_HOST
+#define SECRET_MQTT_HOST  ""
+#define SECRET_MQTT_PORT  1883
+#define SECRET_MQTT_USER  ""
+#define SECRET_MQTT_PASS  ""
+#define SECRET_MQTT_TOPIC "weather/xiao"
+#endif
 
 #define SLEEP_MINUTES 15
 const uint64_t SLEEP_US = (uint64_t)SLEEP_MINUTES * 60ULL * 1000000ULL;
 const unsigned long WIFI_TIMEOUT_MS = 15000;
 const unsigned long NTP_TIMEOUT_MS  = 10000;
 
-#define UPLOAD_EVERY 4     // upload after this many saved readings
-#define MAX_SAVED    16    // keep at most this many if uploads keep failing
+#define MAX_SAVED    16    // readings kept for retry if ThingSpeak uploads keep failing
 
 Adafruit_BMP280 bme; // I2C
 Adafruit_Si7021 sensor = Adafruit_Si7021();
@@ -84,10 +93,6 @@ void saveReading(const Readings &r)
     savedCount--;
   }
   saved[savedCount++] = r;
-  Serial.print("Saved reading ");
-  Serial.print(savedCount);
-  Serial.print(" of ");
-  Serial.println(UPLOAD_EVERY);
 }
 
 bool connectWiFi()
@@ -108,6 +113,12 @@ bool connectWiFi()
   Serial.print("Connected, IP ");
   Serial.println(WiFi.localIP());
   return true;
+}
+
+void wifiOff()
+{
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
 }
 
 // Sets the clock from NTP and corrects the timestamps of saved readings
@@ -135,51 +146,107 @@ bool syncClock()
   return true;
 }
 
-// Sends all saved readings in one ThingSpeak bulk update
-bool uploadSaved()
+void isoTime(time_t ts, char *out, size_t len)
 {
-  if (!connectWiFi()) return false;
+  struct tm t;
+  gmtime_r(&ts, &t);
+  strftime(out, len, "%Y-%m-%dT%H:%M:%SZ", &t);
+}
 
-  bool ok = false;
-  if (syncClock()) {
-    String body = "{\"write_api_key\":\"" SECRET_WRITE_APIKEY "\",\"updates\":[";
-    char buf[200];
-    for (int i = 0; i < savedCount; i++) {
-      const Readings &r = saved[i];
-      struct tm t;
-      gmtime_r(&r.ts, &t);
-      char when[25];
-      strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &t);
-      // Field layout matches channel 549856: Temp, Hum, Press, Alt
-      snprintf(buf, sizeof(buf),
-               "%s{\"created_at\":\"%s\",\"field1\":%.2f,\"field2\":%.2f,\"field3\":%.2f,\"field4\":%.2f}",
-               i ? "," : "", when, r.tempF, r.humidity, r.pressMmHg, r.altitudeM);
-      body += buf;
-    }
-    body += "]}";
+// Sends all saved readings in one ThingSpeak bulk update (WiFi must be up)
+bool uploadThingSpeak()
+{
+  String body = "{\"write_api_key\":\"" SECRET_WRITE_APIKEY "\",\"updates\":[";
+  char buf[200];
+  for (int i = 0; i < savedCount; i++) {
+    const Readings &r = saved[i];
+    char when[25];
+    isoTime(r.ts, when, sizeof(when));
+    // Field layout matches channel 549856: Temp, Hum, Press, Alt
+    snprintf(buf, sizeof(buf),
+             "%s{\"created_at\":\"%s\",\"field1\":%.2f,\"field2\":%.2f,\"field3\":%.2f,\"field4\":%.2f}",
+             i ? "," : "", when, r.tempF, r.humidity, r.pressMmHg, r.altitudeM);
+    body += buf;
+  }
+  body += "]}";
 
-    WiFiClientSecure client;
-    client.setInsecure();   // encrypted, but the server certificate is not verified
-    HTTPClient http;
-    String url = "https://api.thingspeak.com/channels/" + String(SECRET_CH_ID) + "/bulk_update.json";
-    http.begin(client, url);
-    http.addHeader("Content-Type", "application/json");
-    int code = http.POST(body);
-    ok = (code == 200 || code == 202);
-    if (ok) {
-      Serial.print("ThingSpeak bulk update OK, ");
-      Serial.print(savedCount);
-      Serial.println(" readings");
-    } else {
-      Serial.print("ThingSpeak bulk update failed, HTTP code ");
-      Serial.println(code);
-      if (code > 0) Serial.println(http.getString());
-    }
-    http.end();
+  WiFiClientSecure client;
+  client.setInsecure();   // encrypted, but the server certificate is not verified
+  HTTPClient http;
+  String url = "https://api.thingspeak.com/channels/" + String(SECRET_CH_ID) + "/bulk_update.json";
+  http.begin(client, url);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST(body);
+  bool ok = (code == 200 || code == 202);
+  if (ok) {
+    Serial.print("ThingSpeak update OK, ");
+    Serial.print(savedCount);
+    Serial.println(" reading(s)");
+  } else {
+    Serial.print("ThingSpeak update failed, HTTP code ");
+    Serial.println(code);
+    if (code > 0) Serial.println(http.getString());
+  }
+  http.end();
+  return ok;
+}
+
+// Publishes the latest reading to the MQTT broker (WiFi must be up).
+// Topics: <base>/tempF, <base>/humidity, <base>/pressure_mmHg,
+//         <base>/altitude_m, and <base>/state with all fields as JSON.
+// Messages are retained so subscribers see the last value while the board sleeps.
+bool publishMqtt(const Readings &r, bool clockOk)
+{
+  if (strlen(SECRET_MQTT_HOST) == 0) {
+    Serial.println("MQTT not configured, skipping");
+    return false;
   }
 
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  bool useTls = (SECRET_MQTT_PORT == 8883);
+  if (useTls) secure.setInsecure();   // encrypted, but the broker certificate is not verified
+
+  PubSubClient mqtt(useTls ? (Client &)secure : (Client &)plain);
+  mqtt.setServer(SECRET_MQTT_HOST, SECRET_MQTT_PORT);
+
+  String clientId = "xiao-c5-" + WiFi.macAddress();
+  clientId.replace(":", "");
+  bool connected = (strlen(SECRET_MQTT_USER) > 0)
+      ? mqtt.connect(clientId.c_str(), SECRET_MQTT_USER, SECRET_MQTT_PASS)
+      : mqtt.connect(clientId.c_str());
+  if (!connected) {
+    Serial.print("MQTT connect failed, state ");
+    Serial.println(mqtt.state());
+    return false;
+  }
+
+  const String base = SECRET_MQTT_TOPIC;
+  char val[16];
+  bool ok = true;
+
+  snprintf(val, sizeof(val), "%.2f", r.tempF);
+  ok &= mqtt.publish((base + "/tempF").c_str(), val, true);
+  snprintf(val, sizeof(val), "%.2f", r.humidity);
+  ok &= mqtt.publish((base + "/humidity").c_str(), val, true);
+  snprintf(val, sizeof(val), "%.2f", r.pressMmHg);
+  ok &= mqtt.publish((base + "/pressure_mmHg").c_str(), val, true);
+  snprintf(val, sizeof(val), "%.2f", r.altitudeM);
+  ok &= mqtt.publish((base + "/altitude_m").c_str(), val, true);
+
+  char when[25] = "";
+  if (clockOk) isoTime(r.ts, when, sizeof(when));
+  char json[200];
+  snprintf(json, sizeof(json),
+           "{\"time\":\"%s\",\"tempF\":%.2f,\"humidity\":%.2f,\"pressure_mmHg\":%.2f,\"altitude_m\":%.2f}",
+           when, r.tempF, r.humidity, r.pressMmHg, r.altitudeM);
+  ok &= mqtt.publish((base + "/state").c_str(), json, true);
+
+  mqtt.loop();
+  delay(100);          // let the last packet go out before disconnecting
+  mqtt.disconnect();
+
+  Serial.println(ok ? "MQTT publish OK" : "MQTT publish failed");
   return ok;
 }
 
@@ -222,18 +289,16 @@ void setup()
     ok = false;
   }
 
-  // Initial start = power-on or reset, not a wake from deep sleep
-  bool initialStart = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED);
-
   if (ok) {
-    bool nothingSaved = (savedCount == 0);
     saveReading(readSensors());
-    if ((initialStart && nothingSaved) || savedCount >= UPLOAD_EVERY) {
-      if (initialStart && nothingSaved) Serial.println("Initial start: uploading now");
-      if (uploadSaved()) {
-        savedCount = 0;
-      }
-      // on failure the readings stay saved, so the next wake tries again
+    if (connectWiFi()) {
+      bool clockOk = syncClock();                 // also fixes saved timestamps
+      Readings latest = saved[savedCount - 1];
+      bool tsOk = clockOk && uploadThingSpeak();  // ThingSpeak needs real timestamps
+      publishMqtt(latest, clockOk);
+      if (tsOk) savedCount = 0;
+      // on ThingSpeak failure the readings stay saved and are sent next time
+      wifiOff();
     }
   }
   goToSleep();
